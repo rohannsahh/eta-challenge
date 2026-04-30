@@ -243,40 +243,29 @@ def engineer_features(
         dense[:, i] = col
     del cols
 
-    # LightGBM DataFrame (23 base features + 6 weather = 29 features)
-    lgb_df = pd.DataFrame({
-        "pickup_zone":      pu.astype("int16"),
-        "dropoff_zone":     do.astype("int16"),
-        "hour":             hour.astype("int8"),
-        "dow":              dow.astype("int8"),
-        "month":            month.astype("int8"),
-        "passenger_count":  df["passenger_count"].astype("int8").to_numpy(),
-        "is_rush_hour":     is_rush_hour.astype("int8"),
-        "is_weekend":       is_weekend.astype("int8"),
-        "is_night":         is_night.astype("int8"),
-        "is_holiday":       is_holiday.astype("int8"),
-        "hour_x_dow":       hour_x_dow.astype("int16"),
-        "zone_pair_avg":    dense[:, 9],
-        "zone_pair_median": dense[:, 10],
-        "zone_pair_count":  dense[:, 11],
-        "zone_pair_p25":    dense[:, 12],
-        "zone_pair_p75":    dense[:, 13],
-        "pickup_zone_avg":  dense[:, 14],
-        "dropoff_zone_avg": dense[:, 15],
-        "haversine_km":     dense[:, 16],
-        "pickup_lat":       dense[:, 17],
-        "pickup_lon":       dense[:, 18],
-        "dropoff_lat":      dense[:, 19],
-        "dropoff_lon":      dense[:, 20],
-        "temp_c":           dense[:, 21],
-        "precip_mm":        dense[:, 22],
-        "wind_kph":         dense[:, 23],
-        "visibility_km":    dense[:, 24],
-        "is_rain":          dense[:, 25],
-        "is_snow":          dense[:, 26],
-    })[LGB_FEATURES]
+    # LightGBM feature matrix — build from dense + zone int arrays to avoid
+    # pandas DataFrame block-consolidation OOM (would allocate (18, N) float32 = 1.4 GB)
+    # LGB_FEATURES order:
+    #   pickup_zone(0), dropoff_zone(1), hour(2), dow(3), month(4), passenger_count(5),
+    #   is_rush_hour(6), is_weekend(7), is_night(8), is_holiday(9), hour_x_dow(10),
+    #   zone_pair_avg(11)...zone_pair_p75(15), pickup_zone_avg(16), dropoff_zone_avg(17),
+    #   haversine_km(18), pickup_lat(19), pickup_lon(20), dropoff_lat(21), dropoff_lon(22),
+    #   temp_c(23)...is_snow(28)
+    lgb_arr = np.empty((len(df), len(LGB_FEATURES)), dtype="float32")
+    lgb_arr[:, 0]  = pu.to_numpy()
+    lgb_arr[:, 1]  = do.to_numpy()
+    lgb_arr[:, 2]  = hour.to_numpy()
+    lgb_arr[:, 3]  = dow.to_numpy()
+    lgb_arr[:, 4]  = month.to_numpy()
+    lgb_arr[:, 5]  = df["passenger_count"].to_numpy()
+    lgb_arr[:, 6]  = is_rush_hour.to_numpy()
+    lgb_arr[:, 7]  = is_weekend.to_numpy()
+    lgb_arr[:, 8]  = is_night.to_numpy()
+    lgb_arr[:, 9]  = is_holiday.to_numpy()
+    lgb_arr[:, 10] = hour_x_dow.to_numpy()
+    lgb_arr[:, 11:] = dense[:, 9:]  # zone_pair_avg through is_snow (indices 9-26)
 
-    return pu_zones, do_zones, dense, lgb_df
+    return pu_zones, do_zones, dense, lgb_arr
 
 
 class EtaNet(nn.Module):
@@ -457,7 +446,7 @@ def main() -> None:
         verbose=-1,
     )
     t0 = time.time()
-    model_lgb.fit(X_lgb_tr, y_train)
+    model_lgb.fit(X_lgb_tr, y_train, feature_name=LGB_FEATURES)
     print(f"  trained in {time.time() - t0:.0f}s")
     lgb_preds = model_lgb.predict(X_lgb_dv)
     lgb_mae = float(np.mean(np.abs(lgb_preds - y_dev)))
