@@ -1,20 +1,18 @@
 #!/usr/bin/env python
-"""Approach 2: XGBoost with rich features.
+"""Approach 3: LightGBM with extended feature set.
 
-Features added on top of baseline:
-  - zone_pair_avg: historical mean duration for (pickup, dropoff) pair
-  - haversine_km: straight-line distance between zone centroids
-  - is_rush_hour: 7-9am or 4-7pm on weekdays
-  - is_weekend: Saturday or Sunday
-  - is_night: 10pm - 6am
-  - pickup_zone_avg / dropoff_zone_avg: per-zone mean durations
-
-Zone centroids computed from the NYC taxi zone shapefile (EPSG:4326).
-All lookup tables are saved into model.pkl so predict.py needs no files.
+Upgrades over Approach 2 (XGBoost):
+  - LightGBM: faster training, better accuracy on large tabular data
+  - zone_pair_median: median duration per pair (more robust than mean)
+  - zone_pair_count: trip count per pair (confidence signal)
+  - zone_pair_p25 / zone_pair_p75: IQR features (captures variance)
+  - hour_x_dow: interaction feature (rush hour on Mondays != Fridays)
+  - is_holiday: NYC public holiday flag
+  - pickup_lat/lon, dropoff_lat/lon: raw centroid coords for spatial learning
 
 Prerequisites:
     python data/download_data.py   # one-time, ~500 MB download
-    pip install geopandas          # for centroid computation (train only)
+    pip install geopandas lightgbm
 
 Run:
     python baseline.py             # trains and saves model.pkl
@@ -28,9 +26,9 @@ import time
 from pathlib import Path
 
 import geopandas as gpd
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
-import xgboost as xgb
 
 DATA_DIR = Path(__file__).parent / "data"
 MODEL_PATH = Path(__file__).parent / "model.pkl"
@@ -40,13 +38,17 @@ FEATURES = [
     "pickup_zone", "dropoff_zone",
     "hour", "dow", "month",
     "passenger_count",
-    "is_rush_hour", "is_weekend", "is_night",
-    "zone_pair_avg",
+    "is_rush_hour", "is_weekend", "is_night", "is_holiday",
+    "hour_x_dow",
+    "zone_pair_avg", "zone_pair_median", "zone_pair_count",
+    "zone_pair_p25", "zone_pair_p75",
     "pickup_zone_avg", "dropoff_zone_avg",
     "haversine_km",
+    "pickup_lat", "pickup_lon", "dropoff_lat", "dropoff_lon",
 ]
 
-NYC_HOLIDAYS_2023 = {
+# NYC public holidays 2023 (month, day)
+NYC_HOLIDAYS = {
     (1, 1), (1, 16), (2, 20), (5, 29), (6, 19),
     (7, 4), (9, 4), (10, 9), (11, 10), (11, 23), (12, 25),
 }
@@ -89,12 +91,13 @@ def build_haversine_lookup(centroids: dict) -> dict[tuple[int, int], float]:
 
 def engineer_features(
     df: pd.DataFrame,
-    pair_avg: dict,
+    pair_stats: dict,
     global_mean: float,
     pickup_avg: dict,
     dropoff_avg: dict,
     haversine_lookup: dict,
     default_haversine: float,
+    centroids: dict,
 ) -> pd.DataFrame:
     ts = pd.to_datetime(df["requested_at"])
     hour = ts.dt.hour
@@ -109,26 +112,52 @@ def engineer_features(
     ).astype("int8")
     is_weekend = (dow >= 5).astype("int8")
     is_night = ((hour >= 22) | (hour <= 5)).astype("int8")
+    is_holiday = pd.Series(
+        [(int(m), int(d)) in NYC_HOLIDAYS for m, d in zip(month, ts.dt.day)],
+        index=df.index, dtype="int8"
+    )
+    hour_x_dow = (hour * 7 + dow).astype("int16")
 
-    zpa = [pair_avg.get((p, d), global_mean) for p, d in zip(pu, do)]
+    default_stats = {"mean": global_mean, "median": global_mean, "count": 0, "p25": global_mean, "p75": global_mean}
+    zp_mean   = [pair_stats.get((p, d), default_stats)["mean"]   for p, d in zip(pu, do)]
+    zp_median = [pair_stats.get((p, d), default_stats)["median"] for p, d in zip(pu, do)]
+    zp_count  = [pair_stats.get((p, d), default_stats)["count"]  for p, d in zip(pu, do)]
+    zp_p25    = [pair_stats.get((p, d), default_stats)["p25"]    for p, d in zip(pu, do)]
+    zp_p75    = [pair_stats.get((p, d), default_stats)["p75"]    for p, d in zip(pu, do)]
     pua = [pickup_avg.get(p, global_mean) for p in pu]
     doa = [dropoff_avg.get(d, global_mean) for d in do]
     hav = [haversine_lookup.get((p, d), default_haversine) for p, d in zip(pu, do)]
 
+    default_coord = (40.7128, -74.0060)  # NYC center fallback
+    pu_lat = [centroids.get(p, default_coord)[0] for p in pu]
+    pu_lon = [centroids.get(p, default_coord)[1] for p in pu]
+    do_lat = [centroids.get(d, default_coord)[0] for d in do]
+    do_lon = [centroids.get(d, default_coord)[1] for d in do]
+
     return pd.DataFrame({
-        "pickup_zone":      pu.astype("int16"),
-        "dropoff_zone":     do.astype("int16"),
-        "hour":             hour.astype("int8"),
-        "dow":              dow.astype("int8"),
-        "month":            month.astype("int8"),
-        "passenger_count":  df["passenger_count"].astype("int8"),
-        "is_rush_hour":     is_rush_hour,
-        "is_weekend":       is_weekend,
-        "is_night":         is_night,
-        "zone_pair_avg":    np.array(zpa, dtype="float32"),
-        "pickup_zone_avg":  np.array(pua, dtype="float32"),
-        "dropoff_zone_avg": np.array(doa, dtype="float32"),
-        "haversine_km":     np.array(hav, dtype="float32"),
+        "pickup_zone":       pu.astype("int16"),
+        "dropoff_zone":      do.astype("int16"),
+        "hour":              hour.astype("int8"),
+        "dow":               dow.astype("int8"),
+        "month":             month.astype("int8"),
+        "passenger_count":   df["passenger_count"].astype("int8"),
+        "is_rush_hour":      is_rush_hour,
+        "is_weekend":        is_weekend,
+        "is_night":          is_night,
+        "is_holiday":        is_holiday,
+        "hour_x_dow":        hour_x_dow,
+        "zone_pair_avg":     np.array(zp_mean,   dtype="float32"),
+        "zone_pair_median":  np.array(zp_median, dtype="float32"),
+        "zone_pair_count":   np.array(zp_count,  dtype="float32"),
+        "zone_pair_p25":     np.array(zp_p25,    dtype="float32"),
+        "zone_pair_p75":     np.array(zp_p75,    dtype="float32"),
+        "pickup_zone_avg":   np.array(pua, dtype="float32"),
+        "dropoff_zone_avg":  np.array(doa, dtype="float32"),
+        "haversine_km":      np.array(hav, dtype="float32"),
+        "pickup_lat":        np.array(pu_lat, dtype="float32"),
+        "pickup_lon":        np.array(pu_lon, dtype="float32"),
+        "dropoff_lat":       np.array(do_lat, dtype="float32"),
+        "dropoff_lon":       np.array(do_lon, dtype="float32"),
     })[FEATURES]
 
 
@@ -157,51 +186,61 @@ def main() -> None:
 
     print("\nBuilding lookup tables from training data...")
     global_mean = float(train["duration_seconds"].mean())
-    pair_avg = (
-        train.groupby(["pickup_zone", "dropoff_zone"])["duration_seconds"]
-        .mean().to_dict()
-    )
+
+    grp = train.groupby(["pickup_zone", "dropoff_zone"])["duration_seconds"]
+    pair_stats = {
+        k: {
+            "mean":   float(v.mean()),
+            "median": float(v.median()),
+            "count":  int(len(v)),
+            "p25":    float(v.quantile(0.25)),
+            "p75":    float(v.quantile(0.75)),
+        }
+        for k, v in grp
+    }
     pickup_avg = train.groupby("pickup_zone")["duration_seconds"].mean().to_dict()
     dropoff_avg = train.groupby("dropoff_zone")["duration_seconds"].mean().to_dict()
-    print(f"  {len(pair_avg):,} zone pairs, global mean: {global_mean:.1f}s")
+    print(f"  {len(pair_stats):,} zone pairs, global mean: {global_mean:.1f}s")
 
     print("\nEngineering features...")
     dev = pd.read_parquet(dev_path)
-    X_train = engineer_features(train, pair_avg, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine)
+    X_train = engineer_features(train, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids)
     y_train = train["duration_seconds"].to_numpy()
-    X_dev = engineer_features(dev, pair_avg, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine)
+    X_dev = engineer_features(dev, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids)
     y_dev = dev["duration_seconds"].to_numpy()
-    print(f"  Features: {FEATURES}")
+    print(f"  {len(FEATURES)} features: {FEATURES}")
 
-    print("\nTraining XGBoost...")
-    model_xgb = xgb.XGBRegressor(
-        n_estimators=500,
+    print("\nTraining LightGBM...")
+    model_lgb = lgb.LGBMRegressor(
+        n_estimators=1000,
         max_depth=8,
         learning_rate=0.05,
         subsample=0.8,
         colsample_bytree=0.8,
-        min_child_weight=5,
-        tree_method="hist",
+        min_child_samples=20,
+        num_leaves=127,
         n_jobs=-1,
         random_state=42,
+        verbose=-1,
     )
     t0 = time.time()
-    model_xgb.fit(X_train, y_train, verbose=False)
+    model_lgb.fit(X_train, y_train)
     print(f"  trained in {time.time() - t0:.0f}s")
 
-    preds = model_xgb.predict(X_dev)
+    preds = model_lgb.predict(X_dev)
     mae = float(np.mean(np.abs(preds - y_dev)))
     print(f"\nDev MAE: {mae:.1f} seconds")
 
     # Bundle everything needed at inference into model.pkl
     bundle = {
-        "model": model_xgb,
-        "pair_avg": pair_avg,
+        "model": model_lgb,
+        "pair_stats": pair_stats,
         "global_mean": global_mean,
         "pickup_avg": pickup_avg,
         "dropoff_avg": dropoff_avg,
         "haversine_lookup": haversine_lookup,
         "default_haversine": default_haversine,
+        "centroids": centroids,
         "features": FEATURES,
     }
     with open(MODEL_PATH, "wb") as f:
