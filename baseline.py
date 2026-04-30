@@ -243,29 +243,7 @@ def engineer_features(
         dense[:, i] = col
     del cols
 
-    # LightGBM feature matrix — build from dense + zone int arrays to avoid
-    # pandas DataFrame block-consolidation OOM (would allocate (18, N) float32 = 1.4 GB)
-    # LGB_FEATURES order:
-    #   pickup_zone(0), dropoff_zone(1), hour(2), dow(3), month(4), passenger_count(5),
-    #   is_rush_hour(6), is_weekend(7), is_night(8), is_holiday(9), hour_x_dow(10),
-    #   zone_pair_avg(11)...zone_pair_p75(15), pickup_zone_avg(16), dropoff_zone_avg(17),
-    #   haversine_km(18), pickup_lat(19), pickup_lon(20), dropoff_lat(21), dropoff_lon(22),
-    #   temp_c(23)...is_snow(28)
-    lgb_arr = np.empty((len(df), len(LGB_FEATURES)), dtype="float32")
-    lgb_arr[:, 0]  = pu.to_numpy()
-    lgb_arr[:, 1]  = do.to_numpy()
-    lgb_arr[:, 2]  = hour.to_numpy()
-    lgb_arr[:, 3]  = dow.to_numpy()
-    lgb_arr[:, 4]  = month.to_numpy()
-    lgb_arr[:, 5]  = df["passenger_count"].to_numpy()
-    lgb_arr[:, 6]  = is_rush_hour.to_numpy()
-    lgb_arr[:, 7]  = is_weekend.to_numpy()
-    lgb_arr[:, 8]  = is_night.to_numpy()
-    lgb_arr[:, 9]  = is_holiday.to_numpy()
-    lgb_arr[:, 10] = hour_x_dow.to_numpy()
-    lgb_arr[:, 11:] = dense[:, 9:]  # zone_pair_avg through is_snow (indices 9-26)
-
-    return pu_zones, do_zones, dense, lgb_arr
+    return pu_zones, do_zones, dense
 
 
 class EtaNet(nn.Module):
@@ -364,12 +342,12 @@ def main() -> None:
 
     print("\nEngineering features...")
     y_train = train["duration_seconds"].to_numpy(dtype="float32")
-    pu_tr, do_tr, X_tr, X_lgb_tr = engineer_features(train, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids, hourly_weather, climate_weather)
+    pu_tr, do_tr, X_tr = engineer_features(train, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids, hourly_weather, climate_weather)
     del train  # free ~4GB RAM before loading dev
 
     dev = pd.read_parquet(dev_path)
     y_dev = dev["duration_seconds"].to_numpy(dtype="float32")
-    pu_dv, do_dv, X_dv, X_lgb_dv = engineer_features(dev, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids, hourly_weather, climate_weather)
+    pu_dv, do_dv, X_dv = engineer_features(dev, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids, hourly_weather, climate_weather)
     del dev
     print(f"  Train: {len(y_train):,} rows, {X_tr.shape[1]} dense features")
 
@@ -431,31 +409,11 @@ def main() -> None:
     nn_mae = float(np.mean(np.abs(nn_preds - y_dev)))
     print(f"  NN Dev MAE: {nn_mae:.1f}s")
 
-    # Train LightGBM on full 10M subsample
-    print("\nTraining LightGBM...")
-    model_lgb = lgb.LGBMRegressor(
-        n_estimators=1000,
-        max_depth=8,
-        learning_rate=0.05,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        min_child_samples=20,
-        num_leaves=127,
-        n_jobs=-1,
-        random_state=42,
-        verbose=-1,
-    )
-    t0 = time.time()
-    model_lgb.fit(X_lgb_tr, y_train, feature_name=LGB_FEATURES)
-    print(f"  trained in {time.time() - t0:.0f}s")
-    lgb_preds = model_lgb.predict(X_lgb_dv)
-    lgb_mae = float(np.mean(np.abs(lgb_preds - y_dev)))
-    print(f"  LGB Dev MAE: {lgb_mae:.1f}s")
-
-    # Ensemble blend
-    ensemble_preds = NN_WEIGHT * nn_preds + (1 - NN_WEIGHT) * lgb_preds
-    mae = float(np.mean(np.abs(ensemble_preds - y_dev)))
-    print(f"\nEnsemble Dev MAE: {mae:.1f} seconds  (nn={NN_WEIGHT:.1f}, lgb={1-NN_WEIGHT:.1f})")
+    # LightGBM skipped: NN_WEIGHT=1.0 so LGB is not used at inference.
+    # Skipping avoids allocating a (20M, 29) float32 array = 2.16 GiB OOM.
+    model_lgb = None
+    mae = float(np.mean(np.abs(nn_preds - y_dev)))
+    print(f"\nDev MAE: {mae:.1f} seconds (NN only)")
 
     # Extract weights for numpy inference
     nn_weights = extract_weights(model)
