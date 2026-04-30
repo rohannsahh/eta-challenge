@@ -39,7 +39,10 @@ DATA_DIR = Path(__file__).parent / "data"
 MODEL_PATH = Path(__file__).parent / "model.pkl"
 SHAPEFILE = DATA_DIR / "taxi_zones" / "taxi_zones"
 
+WEATHER_PATH = DATA_DIR / "weather_2023.parquet"
+
 # Dense features fed into the MLP (zone IDs go through embeddings separately)
+# Weather features (indices 21-26) are appended after the original 21 features
 DENSE_FEATURES = [
     "hour", "dow", "month", "passenger_count",
     "is_rush_hour", "is_weekend", "is_night", "is_holiday",
@@ -49,6 +52,8 @@ DENSE_FEATURES = [
     "pickup_zone_avg", "dropoff_zone_avg",
     "haversine_km",
     "pickup_lat", "pickup_lon", "dropoff_lat", "dropoff_lon",
+    # Weather features
+    "temp_c", "precip_mm", "wind_kph", "visibility_km", "is_rain", "is_snow",
 ]
 
 MAX_ZONES  = 266   # zones 1-265, index 0 reserved for unknown
@@ -60,7 +65,7 @@ LR         = 1e-3
 TRAIN_ROWS = 20_000_000   # row-group sampled; avoids 4GB contiguous malloc OOM
 NN_WEIGHT  = 0.6          # ensemble blend: final = NN_WEIGHT * nn + (1-NN_WEIGHT) * lgbm
 
-# LightGBM features (23 — same as Approach 3)
+# LightGBM features (23 base + 6 weather = 29 features)
 LGB_FEATURES = [
     "pickup_zone", "dropoff_zone",
     "hour", "dow", "month", "passenger_count",
@@ -71,6 +76,7 @@ LGB_FEATURES = [
     "pickup_zone_avg", "dropoff_zone_avg",
     "haversine_km",
     "pickup_lat", "pickup_lon", "dropoff_lat", "dropoff_lon",
+    "temp_c", "precip_mm", "wind_kph", "visibility_km", "is_rain", "is_snow",
 ]
 
 # NYC public holidays 2023 (month, day)
@@ -115,6 +121,40 @@ def build_haversine_lookup(centroids: dict) -> dict[tuple[int, int], float]:
     return lookup
 
 
+def build_weather_lookups(weather_path: Path) -> tuple[dict, dict]:
+    """Returns (hourly_lookup, climate_lookup).
+
+    hourly_lookup:  {pandas Timestamp floored to hour: [temp_c, precip_mm, wind_kph, vis_km, is_rain, is_snow]}
+    climate_lookup: {(month, hour): [avg_temp_c, avg_precip_mm, avg_wind_kph, avg_vis_km, rain_prob, snow_prob]}
+    """
+    # WMO weather codes: rain=51-67,80-82, snow=71-77,85-86, thunderstorm=95-99
+    RAIN_CODES = set(range(51, 68)) | {80, 81, 82}
+    SNOW_CODES = set(range(71, 78)) | {85, 86}
+
+    wdf = pd.read_parquet(weather_path)
+    wdf["time"] = pd.to_datetime(wdf["time"])
+    wdf["is_rain"] = wdf["weathercode"].isin(RAIN_CODES).astype("float32")
+    wdf["is_snow"] = wdf["weathercode"].isin(SNOW_CODES).astype("float32")
+
+    hourly_lookup: dict = {}
+    for row in wdf.itertuples(index=False):
+        hourly_lookup[row.time] = [
+            float(row.temp_c), float(row.precip_mm), float(row.wind_kph),
+            float(row.visibility_km), float(row.is_rain), float(row.is_snow),
+        ]
+
+    # Climate averages by (month, hour_of_day) — used at inference for unseen dates
+    wdf["month"] = wdf["time"].dt.month
+    wdf["hour"]  = wdf["time"].dt.hour
+    climate_df = wdf.groupby(["month", "hour"])[["temp_c", "precip_mm", "wind_kph", "visibility_km", "is_rain", "is_snow"]].mean()
+    climate_lookup: dict = {
+        (int(m), int(h)): row.tolist()
+        for (m, h), row in climate_df.iterrows()
+    }
+    print(f"  Weather: {len(hourly_lookup):,} hourly entries, {len(climate_lookup)} climate buckets")
+    return hourly_lookup, climate_lookup
+
+
 def engineer_features(
     df: pd.DataFrame,
     pair_stats: dict,
@@ -124,6 +164,8 @@ def engineer_features(
     haversine_lookup: dict,
     default_haversine: float,
     centroids: dict,
+    hourly_weather: dict,
+    climate_weather: dict,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, pd.DataFrame]:
     """Returns (pu_zones, do_zones, dense_array, lgb_df)."""
     ts = pd.to_datetime(df["requested_at"])
@@ -165,6 +207,21 @@ def engineer_features(
     pu_zones = np.clip(pu.to_numpy(), 0, MAX_ZONES - 1).astype("int32")
     do_zones = np.clip(do.to_numpy(), 0, MAX_ZONES - 1).astype("int32")
 
+    # Weather features: look up exact hourly, fall back to climate average
+    ts_floored = ts.dt.floor("h")
+    default_weather = [12.0, 0.0, 15.0, 10.0, 0.0, 0.0]  # fallback
+    weather_vals = np.array(
+        [hourly_weather.get(t, climate_weather.get((int(m), int(h)), default_weather))
+         for t, m, h in zip(ts_floored, month, hour)],
+        dtype="float32"
+    )  # shape (N, 6)
+    temp_c       = weather_vals[:, 0]
+    precip_mm    = weather_vals[:, 1]
+    wind_kph     = weather_vals[:, 2]
+    visibility_km = weather_vals[:, 3]
+    is_rain      = weather_vals[:, 4]
+    is_snow      = weather_vals[:, 5]
+
     # Pre-allocate to avoid peak memory from building a list of arrays
     N = len(df)
     dense = np.empty((N, len(DENSE_FEATURES)), dtype="float32")
@@ -179,12 +236,13 @@ def engineer_features(
         zp_mean, zp_median, zp_count, zp_p25, zp_p75,
         pua, doa, hav,
         pu_lat, pu_lon, do_lat, do_lon,
+        temp_c, precip_mm, wind_kph, visibility_km, is_rain, is_snow,
     ]
     for i, col in enumerate(cols):
         dense[:, i] = col
     del cols
 
-    # LightGBM DataFrame (same 23 features as Approach 3)
+    # LightGBM DataFrame (23 base features + 6 weather = 29 features)
     lgb_df = pd.DataFrame({
         "pickup_zone":      pu.astype("int16"),
         "dropoff_zone":     do.astype("int16"),
@@ -209,6 +267,12 @@ def engineer_features(
         "pickup_lon":       dense[:, 18],
         "dropoff_lat":      dense[:, 19],
         "dropoff_lon":      dense[:, 20],
+        "temp_c":           dense[:, 21],
+        "precip_mm":        dense[:, 22],
+        "wind_kph":         dense[:, 23],
+        "visibility_km":    dense[:, 24],
+        "is_rain":          dense[:, 25],
+        "is_snow":          dense[:, 26],
     })[LGB_FEATURES]
 
     return pu_zones, do_zones, dense, lgb_df
@@ -305,14 +369,17 @@ def main() -> None:
     dropoff_avg = train.groupby("dropoff_zone")["duration_seconds"].mean().to_dict()
     print(f"  {len(pair_stats):,} zone pairs, global mean: {global_mean:.1f}s")
 
+    print("\nLoading weather data...")
+    hourly_weather, climate_weather = build_weather_lookups(WEATHER_PATH)
+
     print("\nEngineering features...")
     y_train = train["duration_seconds"].to_numpy(dtype="float32")
-    pu_tr, do_tr, X_tr, X_lgb_tr = engineer_features(train, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids)
+    pu_tr, do_tr, X_tr, X_lgb_tr = engineer_features(train, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids, hourly_weather, climate_weather)
     del train  # free ~4GB RAM before loading dev
 
     dev = pd.read_parquet(dev_path)
     y_dev = dev["duration_seconds"].to_numpy(dtype="float32")
-    pu_dv, do_dv, X_dv, X_lgb_dv = engineer_features(dev, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids)
+    pu_dv, do_dv, X_dv, X_lgb_dv = engineer_features(dev, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids, hourly_weather, climate_weather)
     del dev
     print(f"  Train: {len(y_train):,} rows, {X_tr.shape[1]} dense features")
 
@@ -421,6 +488,7 @@ def main() -> None:
         "centroids": centroids,
         "dense_features": DENSE_FEATURES,
         "lgb_features": LGB_FEATURES,
+        "climate_weather": climate_weather,   # {(month, hour): [temp_c, precip_mm, wind_kph, vis_km, is_rain, is_snow]}
     }
     with open(MODEL_PATH, "wb") as f:
         pickle.dump(bundle, f)

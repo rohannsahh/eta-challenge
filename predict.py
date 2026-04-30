@@ -1,10 +1,11 @@
 """Submission interface — this is what Gobblecube's grader imports.
 
-Approach 6: Ensemble — LightGBM + Neural Net with Zone Embeddings.
-  prediction = 0.6 × nn_pred + 0.4 × lgbm_pred
+Approach 7: GPU-trained NN + LightGBM ensemble with weather features.
+  prediction = _NN_WEIGHT * nn_pred + (1 - _NN_WEIGHT) * lgb_pred
 
 NN inference: pure numpy forward pass (no torch needed).
 LightGBM inference: standard lgb model.predict().
+Weather: climate averages by (month, hour) — no external API calls needed.
 """
 
 from __future__ import annotations
@@ -31,6 +32,8 @@ _HAVERSINE: dict = _BUNDLE["haversine_lookup"]
 _DEFAULT_HAV: float = _BUNDLE["default_haversine"]
 _CENTROIDS: dict = _BUNDLE["centroids"]
 _LGB_FEATURES: list = _BUNDLE.get("lgb_features", [])
+_CLIMATE: dict = _BUNDLE.get("climate_weather", {})  # {(month, hour): [temp_c, precip_mm, wind_kph, vis_km, is_rain, is_snow]}
+_DEFAULT_WEATHER = [12.0, 0.0, 15.0, 10.0, 0.0, 0.0]
 
 _DEFAULT_COORD = (40.7128, -74.0060)
 _NYC_HOLIDAYS = {
@@ -83,6 +86,10 @@ def predict(request: dict) -> float:
     pua      = _PICKUP_AVG.get(pu, _GLOBAL_MEAN)
     doa      = _DROPOFF_AVG.get(do, _GLOBAL_MEAN)
 
+    # Weather: climate averages by (month, hour) — no external call needed
+    weath = _CLIMATE.get((month, hour), _DEFAULT_WEATHER)
+    temp_c, precip_mm, wind_kph, visibility_km, is_rain, is_snow = weath
+
     # Shared feature values
     dense = np.array([
         hour, dow, month, float(request["passenger_count"]),
@@ -92,6 +99,7 @@ def predict(request: dict) -> float:
         pua, doa, hav,
         pu_coord[0], pu_coord[1],
         do_coord[0], do_coord[1],
+        temp_c, precip_mm, wind_kph, visibility_km, is_rain, is_snow,
     ], dtype="float32")
 
     # NN prediction
@@ -116,6 +124,8 @@ def predict(request: dict) -> float:
             "haversine_km": hav,
             "pickup_lat": pu_coord[0], "pickup_lon": pu_coord[1],
             "dropoff_lat": do_coord[0], "dropoff_lon": do_coord[1],
+            "temp_c": temp_c, "precip_mm": precip_mm, "wind_kph": wind_kph,
+            "visibility_km": visibility_km, "is_rain": is_rain, "is_snow": is_snow,
         }])[_LGB_FEATURES]
         lgb_pred = float(_LGB.predict(lgb_row)[0])
     else:
