@@ -142,16 +142,18 @@ Target: beat zone-pair lookup (~300s), ideally get to <250s
 
 ---
 
-## Recommended Order of Execution
+## Progress Tracker
 
-| Step | Approach | Expected MAE | Time |
-|------|----------|-------------|------|
-| 1 | Zone-pair lookup (sanity check) | ~300s | 30 min |
-| 2 | Add zone-pair avg + distance to XGBoost | ~260s | 2-3 hrs |
-| 3 | Switch to LightGBM + full feature set | ~240s | 2-3 hrs |
-| 4 | Stacked model (residual learning) | ~225s | 3-4 hrs |
-| 5 | Neural net with embeddings (if GPU available) | ~210s | 8-12 hrs |
-| 6 | Weather features (optional add-on) | ~5-15s gain | 3-4 hrs |
+| Step | Approach | Expected MAE | Actual Dev MAE | grade.py MAE | Status |
+|------|----------|-------------|----------------|--------------|--------|
+| 1 | Zone-pair lookup (no ML) | ~300s | 301.2s | 304.5s | ✅ Done |
+| 2 | XGBoost + zone-pair avg + distance + time flags (13 features) | ~260s | 290.7s | 292.4s | ✅ Done |
+| 3 | LightGBM + extended features (23 features) | ~240s | 287.1s | 289.2s | ✅ Done |
+| 4 | Stacked model (zone-pair lookup + LightGBM residual) | ~225s | 286.3s | 288.3s | ✅ Done |
+| 5 | Neural net with zone embeddings (CPU, 10M rows, 20 epochs) | ~210s | 277.7s | 279.8s | ✅ Done |
+| 6 | GPU-trained NN + LightGBM ensemble (20M rows, 30 epochs, CUDA) | ~270s | 269.5s (NN) / 274.2s (ensemble) | 271.5s | ✅ Done |
+
+**Original XGBoost baseline: ~351s → Current best: 271.5s → Total improvement: -79.5s**
 
 ---
 

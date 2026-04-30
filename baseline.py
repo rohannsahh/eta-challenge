@@ -1,23 +1,19 @@
 #!/usr/bin/env python
-"""Approach 5: Neural Network with Zone Embeddings.
+"""Approach 6: Ensemble — LightGBM + Neural Net with Zone Embeddings.
 
-Architecture:
-  pickup_zone  → Embedding(266, 32) ─┐
-  dropoff_zone → Embedding(266, 32) ─┤─ concat(85) → MLP → duration_seconds
-  21 dense features (normalized)    ─┘
+Final prediction = 0.4 × lgbm_pred + 0.6 × nn_pred
 
-MLP: Linear(85→256) → ReLU → Linear(256→128) → ReLU → Linear(128→64) → ReLU → Linear(64→1)
+The two models make different types of errors:
+  - LightGBM: strong on zone-pair stats, weak on cross-zone spatial patterns
+  - EtaNet:   strong on spatial patterns (embeddings), weaker on rare pairs
+Blending cancels out each model's blind spots.
 
-Key insight: Zone embeddings let the model learn that adjacent zones behave
-similarly. Tree models treat zone IDs as arbitrary integers; embeddings
-capture spatial/traffic relationships in a dense vector space.
-
-Training uses PyTorch (GPU if available). Inference uses a pure numpy
-forward pass — no torch dependency in the Docker image.
+Both models are trained and saved together into a single model.pkl bundle.
+Inference uses LightGBM directly + pure numpy for the NN — no extra deps.
 
 Prerequisites:
     python data/download_data.py
-    pip install torch geopandas  (torch only needed for training, not inference)
+    pip install torch geopandas lightgbm
 
 Run:
     python baseline.py
@@ -31,8 +27,10 @@ import time
 from pathlib import Path
 
 import geopandas as gpd
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
@@ -56,10 +54,24 @@ DENSE_FEATURES = [
 MAX_ZONES  = 266   # zones 1-265, index 0 reserved for unknown
 EMB_DIM    = 32
 HIDDEN     = [256, 128, 64]
-BATCH      = 65536
-EPOCHS     = 20
+BATCH      = 131072  # larger batch on GPU
+EPOCHS     = 30
 LR         = 1e-3
-TRAIN_ROWS = 10_000_000   # subsample for memory; still 200M examples over 20 epochs
+TRAIN_ROWS = 20_000_000   # row-group sampled; avoids 4GB contiguous malloc OOM
+NN_WEIGHT  = 0.6          # ensemble blend: final = NN_WEIGHT * nn + (1-NN_WEIGHT) * lgbm
+
+# LightGBM features (23 — same as Approach 3)
+LGB_FEATURES = [
+    "pickup_zone", "dropoff_zone",
+    "hour", "dow", "month", "passenger_count",
+    "is_rush_hour", "is_weekend", "is_night", "is_holiday",
+    "hour_x_dow",
+    "zone_pair_avg", "zone_pair_median", "zone_pair_count",
+    "zone_pair_p25", "zone_pair_p75",
+    "pickup_zone_avg", "dropoff_zone_avg",
+    "haversine_km",
+    "pickup_lat", "pickup_lon", "dropoff_lat", "dropoff_lon",
+]
 
 # NYC public holidays 2023 (month, day)
 NYC_HOLIDAYS = {
@@ -112,8 +124,8 @@ def engineer_features(
     haversine_lookup: dict,
     default_haversine: float,
     centroids: dict,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Returns (pu_zones, do_zones, dense_array) as numpy arrays."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, pd.DataFrame]:
+    """Returns (pu_zones, do_zones, dense_array, lgb_df)."""
     ts = pd.to_datetime(df["requested_at"])
     hour = ts.dt.hour
     dow = ts.dt.dayofweek
@@ -171,7 +183,35 @@ def engineer_features(
     for i, col in enumerate(cols):
         dense[:, i] = col
     del cols
-    return pu_zones, do_zones, dense
+
+    # LightGBM DataFrame (same 23 features as Approach 3)
+    lgb_df = pd.DataFrame({
+        "pickup_zone":      pu.astype("int16"),
+        "dropoff_zone":     do.astype("int16"),
+        "hour":             hour.astype("int8"),
+        "dow":              dow.astype("int8"),
+        "month":            month.astype("int8"),
+        "passenger_count":  df["passenger_count"].astype("int8").to_numpy(),
+        "is_rush_hour":     is_rush_hour.astype("int8"),
+        "is_weekend":       is_weekend.astype("int8"),
+        "is_night":         is_night.astype("int8"),
+        "is_holiday":       is_holiday.astype("int8"),
+        "hour_x_dow":       hour_x_dow.astype("int16"),
+        "zone_pair_avg":    dense[:, 9],
+        "zone_pair_median": dense[:, 10],
+        "zone_pair_count":  dense[:, 11],
+        "zone_pair_p25":    dense[:, 12],
+        "zone_pair_p75":    dense[:, 13],
+        "pickup_zone_avg":  dense[:, 14],
+        "dropoff_zone_avg": dense[:, 15],
+        "haversine_km":     dense[:, 16],
+        "pickup_lat":       dense[:, 17],
+        "pickup_lon":       dense[:, 18],
+        "dropoff_lat":      dense[:, 19],
+        "dropoff_lon":      dense[:, 20],
+    })[LGB_FEATURES]
+
+    return pu_zones, do_zones, dense, lgb_df
 
 
 class EtaNet(nn.Module):
@@ -229,12 +269,24 @@ def main() -> None:
 
     print("\nLoading training data...")
     t0 = time.time()
-    train = pd.read_parquet(train_path)
-    print(f"  {len(train):,} rows loaded in {time.time() - t0:.0f}s")
-
-    if len(train) > TRAIN_ROWS:
-        print(f"  Subsampling to {TRAIN_ROWS:,} rows (memory constraint)...")
-        train = train.sample(n=TRAIN_ROWS, random_state=42).reset_index(drop=True)
+    pf = pq.ParquetFile(train_path)
+    total_rows = pf.metadata.num_rows
+    if TRAIN_ROWS and total_rows > TRAIN_ROWS:
+        # Stream in 500k-row batches and subsample each — avoids any large contiguous alloc
+        sample_rate = (TRAIN_ROWS * 1.5) / total_rows
+        chunks = []
+        rng = np.random.default_rng(42)
+        for batch in pf.iter_batches(batch_size=500_000):
+            df_chunk = batch.to_pandas()
+            mask = rng.random(len(df_chunk)) < sample_rate
+            chunks.append(df_chunk[mask])
+        train = pd.concat(chunks, ignore_index=True)
+        if len(train) > TRAIN_ROWS:
+            train = train.sample(n=TRAIN_ROWS, random_state=42).reset_index(drop=True)
+        print(f"  {total_rows:,} total rows; sampled {len(train):,} in {time.time()-t0:.0f}s")
+    else:
+        train = pf.read().to_pandas()
+        print(f"  {len(train):,} rows loaded in {time.time() - t0:.0f}s")
 
     print("\nBuilding lookup tables...")
     global_mean = float(train["duration_seconds"].mean())
@@ -255,12 +307,12 @@ def main() -> None:
 
     print("\nEngineering features...")
     y_train = train["duration_seconds"].to_numpy(dtype="float32")
-    pu_tr, do_tr, X_tr = engineer_features(train, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids)
+    pu_tr, do_tr, X_tr, X_lgb_tr = engineer_features(train, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids)
     del train  # free ~4GB RAM before loading dev
 
     dev = pd.read_parquet(dev_path)
     y_dev = dev["duration_seconds"].to_numpy(dtype="float32")
-    pu_dv, do_dv, X_dv = engineer_features(dev, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids)
+    pu_dv, do_dv, X_dv, X_lgb_dv = engineer_features(dev, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids)
     del dev
     print(f"  Train: {len(y_train):,} rows, {X_tr.shape[1]} dense features")
 
@@ -318,9 +370,35 @@ def main() -> None:
         do_t = torch.from_numpy(do_dv).to(device)
         x_t  = torch.from_numpy(X_dv_n).to(device)
         pred_n = model(pu_t, do_t, x_t).cpu().numpy()
-    preds = pred_n * y_std + y_mean
-    mae = float(np.mean(np.abs(preds - y_dev)))
-    print(f"\nDev MAE: {mae:.1f} seconds")
+    nn_preds = pred_n * y_std + y_mean
+    nn_mae = float(np.mean(np.abs(nn_preds - y_dev)))
+    print(f"  NN Dev MAE: {nn_mae:.1f}s")
+
+    # Train LightGBM on full 10M subsample
+    print("\nTraining LightGBM...")
+    model_lgb = lgb.LGBMRegressor(
+        n_estimators=1000,
+        max_depth=8,
+        learning_rate=0.05,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        min_child_samples=20,
+        num_leaves=127,
+        n_jobs=-1,
+        random_state=42,
+        verbose=-1,
+    )
+    t0 = time.time()
+    model_lgb.fit(X_lgb_tr, y_train)
+    print(f"  trained in {time.time() - t0:.0f}s")
+    lgb_preds = model_lgb.predict(X_lgb_dv)
+    lgb_mae = float(np.mean(np.abs(lgb_preds - y_dev)))
+    print(f"  LGB Dev MAE: {lgb_mae:.1f}s")
+
+    # Ensemble blend
+    ensemble_preds = NN_WEIGHT * nn_preds + (1 - NN_WEIGHT) * lgb_preds
+    mae = float(np.mean(np.abs(ensemble_preds - y_dev)))
+    print(f"\nEnsemble Dev MAE: {mae:.1f} seconds  (nn={NN_WEIGHT:.1f}, lgb={1-NN_WEIGHT:.1f})")
 
     # Extract weights for numpy inference
     nn_weights = extract_weights(model)
@@ -330,8 +408,10 @@ def main() -> None:
     nn_weights["y_std"]     = y_std
 
     bundle = {
-        "type": "neural_net",
+        "type": "ensemble",
         "nn_weights": nn_weights,
+        "lgb_model": model_lgb,
+        "nn_weight": NN_WEIGHT,
         "pair_stats": pair_stats,
         "global_mean": global_mean,
         "pickup_avg": pickup_avg,
@@ -340,6 +420,7 @@ def main() -> None:
         "default_haversine": default_haversine,
         "centroids": centroids,
         "dense_features": DENSE_FEATURES,
+        "lgb_features": LGB_FEATURES,
     }
     with open(MODEL_PATH, "wb") as f:
         pickle.dump(bundle, f)
