@@ -208,31 +208,32 @@ def engineer_features(
     do_zones = np.clip(do.to_numpy(), 0, MAX_ZONES - 1).astype("int32")
 
     # Weather features: look up exact hourly, fall back to climate average
+    # Build one array per feature to avoid allocating a giant (N,6) intermediate
     ts_floored = ts.dt.floor("h")
     default_weather = [12.0, 0.0, 15.0, 10.0, 0.0, 0.0]  # fallback
-    weather_vals = np.array(
-        [hourly_weather.get(t, climate_weather.get((int(m), int(h)), default_weather))
-         for t, m, h in zip(ts_floored, month, hour)],
-        dtype="float32"
-    )  # shape (N, 6)
-    temp_c       = weather_vals[:, 0]
-    precip_mm    = weather_vals[:, 1]
-    wind_kph     = weather_vals[:, 2]
-    visibility_km = weather_vals[:, 3]
-    is_rain      = weather_vals[:, 4]
-    is_snow      = weather_vals[:, 5]
+    _wlookup = [
+        hourly_weather.get(t, climate_weather.get((int(m), int(h)), default_weather))
+        for t, m, h in zip(ts_floored, month, hour)
+    ]
+    temp_c        = np.array([w[0] for w in _wlookup], dtype="float32")
+    precip_mm     = np.array([w[1] for w in _wlookup], dtype="float32")
+    wind_kph      = np.array([w[2] for w in _wlookup], dtype="float32")
+    visibility_km = np.array([w[3] for w in _wlookup], dtype="float32")
+    is_rain       = np.array([w[4] for w in _wlookup], dtype="float32")
+    is_snow       = np.array([w[5] for w in _wlookup], dtype="float32")
+    del _wlookup
 
     # Pre-allocate to avoid peak memory from building a list of arrays
     N = len(df)
     dense = np.empty((N, len(DENSE_FEATURES)), dtype="float32")
     cols = [
         hour.to_numpy(), dow.to_numpy(), month.to_numpy(),
-        df["passenger_count"].astype("float32").to_numpy(),
-        is_rush_hour.astype("float32").to_numpy(),
-        is_weekend.astype("float32").to_numpy(),
-        is_night.astype("float32").to_numpy(),
-        is_holiday.astype("float32").to_numpy(),
-        hour_x_dow.astype("float32").to_numpy(),
+        df["passenger_count"].to_numpy(),      # int -> float32 on assignment
+        is_rush_hour.to_numpy(),               # int8 -> float32 on assignment
+        is_weekend.to_numpy(),
+        is_night.to_numpy(),
+        is_holiday.to_numpy(),
+        hour_x_dow.to_numpy(),
         zp_mean, zp_median, zp_count, zp_p25, zp_p75,
         pua, doa, hav,
         pu_lat, pu_lon, do_lat, do_lon,
