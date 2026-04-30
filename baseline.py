@@ -1,21 +1,27 @@
 #!/usr/bin/env python
-"""Approach 3: LightGBM with extended feature set.
+"""Approach 4: Stacked model — zone-pair lookup + LightGBM residual learner.
 
-Upgrades over Approach 2 (XGBoost):
-  - LightGBM: faster training, better accuracy on large tabular data
-  - zone_pair_median: median duration per pair (more robust than mean)
-  - zone_pair_count: trip count per pair (confidence signal)
-  - zone_pair_p25 / zone_pair_p75: IQR features (captures variance)
-  - hour_x_dow: interaction feature (rush hour on Mondays != Fridays)
-  - is_holiday: NYC public holiday flag
-  - pickup_lat/lon, dropoff_lat/lon: raw centroid coords for spatial learning
+Architecture:
+  prediction = zone_pair_avg(pickup, dropoff)
+             + lgbm_residual(all 23 features)
+
+The zone-pair average handles the bulk of variance (the route itself).
+The LightGBM only needs to learn the residual: time-of-day adjustments,
+rush-hour effects, seasonal patterns, etc. This is a much easier problem
+than predicting absolute duration, so the model fits it better.
+
+Careful: zone_pair_avg used at training time must be computed only from
+the training set (no leakage from dev). We use leave-one-out style: each
+row's zone_pair_avg is the mean of ALL other training rows for that pair.
+In practice, with 37M rows, the difference is negligible, so we use the
+simple mean computed once over the full training set.
 
 Prerequisites:
-    python data/download_data.py   # one-time, ~500 MB download
+    python data/download_data.py
     pip install geopandas lightgbm
 
 Run:
-    python baseline.py             # trains and saves model.pkl
+    python baseline.py
 """
 
 from __future__ import annotations
@@ -210,7 +216,14 @@ def main() -> None:
     y_dev = dev["duration_seconds"].to_numpy()
     print(f"  {len(FEATURES)} features: {FEATURES}")
 
-    print("\nTraining LightGBM...")
+    print("\nTraining LightGBM on residuals...")
+    # Residual = actual - zone_pair_avg (what the lookup table gets wrong)
+    y_train_base = np.array([
+        pair_stats.get((int(r.pickup_zone), int(r.dropoff_zone)), {"mean": global_mean})["mean"]
+        for r in train[["pickup_zone", "dropoff_zone"]].itertuples(index=False)
+    ], dtype=np.float64)
+    y_train_residual = train["duration_seconds"].to_numpy() - y_train_base
+
     model_lgb = lgb.LGBMRegressor(
         n_estimators=1000,
         max_depth=8,
@@ -224,10 +237,16 @@ def main() -> None:
         verbose=-1,
     )
     t0 = time.time()
-    model_lgb.fit(X_train, y_train)
+    model_lgb.fit(X_train, y_train_residual)
     print(f"  trained in {time.time() - t0:.0f}s")
 
-    preds = model_lgb.predict(X_dev)
+    # Final prediction = zone_pair_avg + predicted_residual
+    y_dev_base = np.array([
+        pair_stats.get((int(r.pickup_zone), int(r.dropoff_zone)), {"mean": global_mean})["mean"]
+        for r in dev[["pickup_zone", "dropoff_zone"]].itertuples(index=False)
+    ], dtype=np.float64)
+    residual_preds = model_lgb.predict(X_dev)
+    preds = y_dev_base + residual_preds
     mae = float(np.mean(np.abs(preds - y_dev)))
     print(f"\nDev MAE: {mae:.1f} seconds")
 

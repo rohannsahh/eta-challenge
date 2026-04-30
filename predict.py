@@ -1,8 +1,7 @@
 """Submission interface — this is what Gobblecube's grader imports.
 
-Approach 3: LightGBM with extended feature set.
-All lookup tables (zone-pair stats, haversine distances, centroids) are
-bundled into model.pkl so no external files are needed at inference.
+Approach 4: Stacked model — zone-pair lookup + LightGBM residual.
+  prediction = zone_pair_avg(pickup, dropoff) + lgbm_residual(all features)
 """
 
 from __future__ import annotations
@@ -92,4 +91,6 @@ def predict(request: dict) -> float:
         "dropoff_lat":      float(do_coord[0]),
         "dropoff_lon":      float(do_coord[1]),
     }])
-    return float(_MODEL.predict(x)[0])
+    base = stats["mean"]
+    residual = float(_MODEL.predict(x)[0])
+    return float(base + residual)
