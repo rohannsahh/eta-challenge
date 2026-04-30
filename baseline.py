@@ -1,24 +1,23 @@
 #!/usr/bin/env python
-"""Approach 4: Stacked model — zone-pair lookup + LightGBM residual learner.
+"""Approach 5: Neural Network with Zone Embeddings.
 
 Architecture:
-  prediction = zone_pair_avg(pickup, dropoff)
-             + lgbm_residual(all 23 features)
+  pickup_zone  → Embedding(266, 32) ─┐
+  dropoff_zone → Embedding(266, 32) ─┤─ concat(85) → MLP → duration_seconds
+  21 dense features (normalized)    ─┘
 
-The zone-pair average handles the bulk of variance (the route itself).
-The LightGBM only needs to learn the residual: time-of-day adjustments,
-rush-hour effects, seasonal patterns, etc. This is a much easier problem
-than predicting absolute duration, so the model fits it better.
+MLP: Linear(85→256) → ReLU → Linear(256→128) → ReLU → Linear(128→64) → ReLU → Linear(64→1)
 
-Careful: zone_pair_avg used at training time must be computed only from
-the training set (no leakage from dev). We use leave-one-out style: each
-row's zone_pair_avg is the mean of ALL other training rows for that pair.
-In practice, with 37M rows, the difference is negligible, so we use the
-simple mean computed once over the full training set.
+Key insight: Zone embeddings let the model learn that adjacent zones behave
+similarly. Tree models treat zone IDs as arbitrary integers; embeddings
+capture spatial/traffic relationships in a dense vector space.
+
+Training uses PyTorch (GPU if available). Inference uses a pure numpy
+forward pass — no torch dependency in the Docker image.
 
 Prerequisites:
     python data/download_data.py
-    pip install geopandas lightgbm
+    pip install torch geopandas  (torch only needed for training, not inference)
 
 Run:
     python baseline.py
@@ -32,18 +31,19 @@ import time
 from pathlib import Path
 
 import geopandas as gpd
-import lightgbm as lgb
 import numpy as np
 import pandas as pd
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
 
 DATA_DIR = Path(__file__).parent / "data"
 MODEL_PATH = Path(__file__).parent / "model.pkl"
 SHAPEFILE = DATA_DIR / "taxi_zones" / "taxi_zones"
 
-FEATURES = [
-    "pickup_zone", "dropoff_zone",
-    "hour", "dow", "month",
-    "passenger_count",
+# Dense features fed into the MLP (zone IDs go through embeddings separately)
+DENSE_FEATURES = [
+    "hour", "dow", "month", "passenger_count",
     "is_rush_hour", "is_weekend", "is_night", "is_holiday",
     "hour_x_dow",
     "zone_pair_avg", "zone_pair_median", "zone_pair_count",
@@ -52,6 +52,14 @@ FEATURES = [
     "haversine_km",
     "pickup_lat", "pickup_lon", "dropoff_lat", "dropoff_lon",
 ]
+
+MAX_ZONES  = 266   # zones 1-265, index 0 reserved for unknown
+EMB_DIM    = 32
+HIDDEN     = [256, 128, 64]
+BATCH      = 65536
+EPOCHS     = 20
+LR         = 1e-3
+TRAIN_ROWS = 10_000_000   # subsample for memory; still 200M examples over 20 epochs
 
 # NYC public holidays 2023 (month, day)
 NYC_HOLIDAYS = {
@@ -104,10 +112,11 @@ def engineer_features(
     haversine_lookup: dict,
     default_haversine: float,
     centroids: dict,
-) -> pd.DataFrame:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Returns (pu_zones, do_zones, dense_array) as numpy arrays."""
     ts = pd.to_datetime(df["requested_at"])
     hour = ts.dt.hour
-    dow = ts.dt.dayofweek   # 0=Mon, 6=Sun
+    dow = ts.dt.dayofweek
     month = ts.dt.month
     pu = df["pickup_zone"].astype(int)
     do = df["dropoff_zone"].astype(int)
@@ -125,46 +134,78 @@ def engineer_features(
     hour_x_dow = (hour * 7 + dow).astype("int16")
 
     default_stats = {"mean": global_mean, "median": global_mean, "count": 0, "p25": global_mean, "p75": global_mean}
-    zp_mean   = [pair_stats.get((p, d), default_stats)["mean"]   for p, d in zip(pu, do)]
-    zp_median = [pair_stats.get((p, d), default_stats)["median"] for p, d in zip(pu, do)]
-    zp_count  = [pair_stats.get((p, d), default_stats)["count"]  for p, d in zip(pu, do)]
-    zp_p25    = [pair_stats.get((p, d), default_stats)["p25"]    for p, d in zip(pu, do)]
-    zp_p75    = [pair_stats.get((p, d), default_stats)["p75"]    for p, d in zip(pu, do)]
-    pua = [pickup_avg.get(p, global_mean) for p in pu]
-    doa = [dropoff_avg.get(d, global_mean) for d in do]
-    hav = [haversine_lookup.get((p, d), default_haversine) for p, d in zip(pu, do)]
+    zp_mean   = np.array([pair_stats.get((p, d), default_stats)["mean"]   for p, d in zip(pu, do)], dtype="float32")
+    zp_median = np.array([pair_stats.get((p, d), default_stats)["median"] for p, d in zip(pu, do)], dtype="float32")
+    zp_count  = np.array([pair_stats.get((p, d), default_stats)["count"]  for p, d in zip(pu, do)], dtype="float32")
+    zp_p25    = np.array([pair_stats.get((p, d), default_stats)["p25"]    for p, d in zip(pu, do)], dtype="float32")
+    zp_p75    = np.array([pair_stats.get((p, d), default_stats)["p75"]    for p, d in zip(pu, do)], dtype="float32")
+    pua = np.array([pickup_avg.get(p, global_mean) for p in pu], dtype="float32")
+    doa = np.array([dropoff_avg.get(d, global_mean) for d in do], dtype="float32")
+    hav = np.array([haversine_lookup.get((p, d), default_haversine) for p, d in zip(pu, do)], dtype="float32")
 
-    default_coord = (40.7128, -74.0060)  # NYC center fallback
-    pu_lat = [centroids.get(p, default_coord)[0] for p in pu]
-    pu_lon = [centroids.get(p, default_coord)[1] for p in pu]
-    do_lat = [centroids.get(d, default_coord)[0] for d in do]
-    do_lon = [centroids.get(d, default_coord)[1] for d in do]
+    default_coord = (40.7128, -74.0060)
+    pu_lat = np.array([centroids.get(p, default_coord)[0] for p in pu], dtype="float32")
+    pu_lon = np.array([centroids.get(p, default_coord)[1] for p in pu], dtype="float32")
+    do_lat = np.array([centroids.get(d, default_coord)[0] for d in do], dtype="float32")
+    do_lon = np.array([centroids.get(d, default_coord)[1] for d in do], dtype="float32")
 
-    return pd.DataFrame({
-        "pickup_zone":       pu.astype("int16"),
-        "dropoff_zone":      do.astype("int16"),
-        "hour":              hour.astype("int8"),
-        "dow":               dow.astype("int8"),
-        "month":             month.astype("int8"),
-        "passenger_count":   df["passenger_count"].astype("int8"),
-        "is_rush_hour":      is_rush_hour,
-        "is_weekend":        is_weekend,
-        "is_night":          is_night,
-        "is_holiday":        is_holiday,
-        "hour_x_dow":        hour_x_dow,
-        "zone_pair_avg":     np.array(zp_mean,   dtype="float32"),
-        "zone_pair_median":  np.array(zp_median, dtype="float32"),
-        "zone_pair_count":   np.array(zp_count,  dtype="float32"),
-        "zone_pair_p25":     np.array(zp_p25,    dtype="float32"),
-        "zone_pair_p75":     np.array(zp_p75,    dtype="float32"),
-        "pickup_zone_avg":   np.array(pua, dtype="float32"),
-        "dropoff_zone_avg":  np.array(doa, dtype="float32"),
-        "haversine_km":      np.array(hav, dtype="float32"),
-        "pickup_lat":        np.array(pu_lat, dtype="float32"),
-        "pickup_lon":        np.array(pu_lon, dtype="float32"),
-        "dropoff_lat":       np.array(do_lat, dtype="float32"),
-        "dropoff_lon":       np.array(do_lon, dtype="float32"),
-    })[FEATURES]
+    # Zone arrays (clamp to valid index range)
+    pu_zones = np.clip(pu.to_numpy(), 0, MAX_ZONES - 1).astype("int32")
+    do_zones = np.clip(do.to_numpy(), 0, MAX_ZONES - 1).astype("int32")
+
+    # Pre-allocate to avoid peak memory from building a list of arrays
+    N = len(df)
+    dense = np.empty((N, len(DENSE_FEATURES)), dtype="float32")
+    cols = [
+        hour.to_numpy(), dow.to_numpy(), month.to_numpy(),
+        df["passenger_count"].astype("float32").to_numpy(),
+        is_rush_hour.astype("float32").to_numpy(),
+        is_weekend.astype("float32").to_numpy(),
+        is_night.astype("float32").to_numpy(),
+        is_holiday.astype("float32").to_numpy(),
+        hour_x_dow.astype("float32").to_numpy(),
+        zp_mean, zp_median, zp_count, zp_p25, zp_p75,
+        pua, doa, hav,
+        pu_lat, pu_lon, do_lat, do_lon,
+    ]
+    for i, col in enumerate(cols):
+        dense[:, i] = col
+    del cols
+    return pu_zones, do_zones, dense
+
+
+class EtaNet(nn.Module):
+    """Small MLP with zone embeddings."""
+    def __init__(self, n_zones: int, emb_dim: int, n_dense: int, hidden: list[int]):
+        super().__init__()
+        self.pu_emb = nn.Embedding(n_zones, emb_dim)
+        self.do_emb = nn.Embedding(n_zones, emb_dim)
+        in_dim = emb_dim * 2 + n_dense
+        layers: list[nn.Module] = []
+        for h in hidden:
+            layers += [nn.Linear(in_dim, h), nn.ReLU()]
+            in_dim = h
+        layers.append(nn.Linear(in_dim, 1))
+        self.mlp = nn.Sequential(*layers)
+
+    def forward(self, pu: torch.Tensor, do: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        emb = torch.cat([self.pu_emb(pu), self.do_emb(do)], dim=1)
+        return self.mlp(torch.cat([emb, x], dim=1)).squeeze(1)
+
+
+def extract_weights(model: EtaNet) -> dict:
+    """Extract model weights as numpy arrays for torch-free inference."""
+    weights: dict = {
+        "pu_emb": model.pu_emb.weight.detach().cpu().numpy(),  # (n_zones, emb_dim)
+        "do_emb": model.do_emb.weight.detach().cpu().numpy(),
+        "mlp_W": [],
+        "mlp_b": [],
+    }
+    for module in model.mlp:
+        if isinstance(module, nn.Linear):
+            weights["mlp_W"].append(module.weight.detach().cpu().numpy().T)  # (in, out)
+            weights["mlp_b"].append(module.bias.detach().cpu().numpy())
+    return weights
 
 
 def main() -> None:
@@ -173,10 +214,11 @@ def main() -> None:
     for p in (train_path, dev_path):
         if not p.exists():
             raise SystemExit(f"Missing {p.name}. Run `python data/download_data.py` first.")
-    if not SHAPEFILE.exists():
-        raise SystemExit("Missing taxi zone shapefile. Download taxi_zones.zip from the README link.")
 
-    print("Building zone centroids from shapefile...")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
+
+    print("\nBuilding zone centroids from shapefile...")
     centroids = build_zone_centroids(SHAPEFILE)
     print(f"  {len(centroids)} zones with lat/lon centroids")
 
@@ -190,9 +232,12 @@ def main() -> None:
     train = pd.read_parquet(train_path)
     print(f"  {len(train):,} rows loaded in {time.time() - t0:.0f}s")
 
-    print("\nBuilding lookup tables from training data...")
-    global_mean = float(train["duration_seconds"].mean())
+    if len(train) > TRAIN_ROWS:
+        print(f"  Subsampling to {TRAIN_ROWS:,} rows (memory constraint)...")
+        train = train.sample(n=TRAIN_ROWS, random_state=42).reset_index(drop=True)
 
+    print("\nBuilding lookup tables...")
+    global_mean = float(train["duration_seconds"].mean())
     grp = train.groupby(["pickup_zone", "dropoff_zone"])["duration_seconds"]
     pair_stats = {
         k: {
@@ -209,50 +254,84 @@ def main() -> None:
     print(f"  {len(pair_stats):,} zone pairs, global mean: {global_mean:.1f}s")
 
     print("\nEngineering features...")
+    y_train = train["duration_seconds"].to_numpy(dtype="float32")
+    pu_tr, do_tr, X_tr = engineer_features(train, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids)
+    del train  # free ~4GB RAM before loading dev
+
     dev = pd.read_parquet(dev_path)
-    X_train = engineer_features(train, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids)
-    y_train = train["duration_seconds"].to_numpy()
-    X_dev = engineer_features(dev, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids)
-    y_dev = dev["duration_seconds"].to_numpy()
-    print(f"  {len(FEATURES)} features: {FEATURES}")
+    y_dev = dev["duration_seconds"].to_numpy(dtype="float32")
+    pu_dv, do_dv, X_dv = engineer_features(dev, pair_stats, global_mean, pickup_avg, dropoff_avg, haversine_lookup, default_haversine, centroids)
+    del dev
+    print(f"  Train: {len(y_train):,} rows, {X_tr.shape[1]} dense features")
 
-    print("\nTraining LightGBM on residuals...")
-    # Residual = actual - zone_pair_avg (what the lookup table gets wrong)
-    y_train_base = np.array([
-        pair_stats.get((int(r.pickup_zone), int(r.dropoff_zone)), {"mean": global_mean})["mean"]
-        for r in train[["pickup_zone", "dropoff_zone"]].itertuples(index=False)
-    ], dtype=np.float64)
-    y_train_residual = train["duration_seconds"].to_numpy() - y_train_base
+    # Normalize dense features
+    feat_mean = X_tr.mean(axis=0)
+    feat_std  = np.maximum(X_tr.std(axis=0), 1e-6)
+    X_tr_n = ((X_tr - feat_mean) / feat_std).astype("float32")
+    X_dv_n = ((X_dv - feat_mean) / feat_std).astype("float32")
 
-    model_lgb = lgb.LGBMRegressor(
-        n_estimators=1000,
-        max_depth=8,
-        learning_rate=0.05,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        min_child_samples=20,
-        num_leaves=127,
-        n_jobs=-1,
-        random_state=42,
-        verbose=-1,
+    # Normalize target
+    y_mean = float(y_train.mean())
+    y_std  = float(y_train.std())
+    y_tr_n = ((y_train - y_mean) / y_std).astype("float32")
+
+    print("\nBuilding DataLoader...")
+    dataset = TensorDataset(
+        torch.from_numpy(pu_tr),
+        torch.from_numpy(do_tr),
+        torch.from_numpy(X_tr_n),
+        torch.from_numpy(y_tr_n),
     )
-    t0 = time.time()
-    model_lgb.fit(X_train, y_train_residual)
-    print(f"  trained in {time.time() - t0:.0f}s")
+    loader = DataLoader(dataset, batch_size=BATCH, shuffle=True, num_workers=0, pin_memory=(device.type == "cuda"))
 
-    # Final prediction = zone_pair_avg + predicted_residual
-    y_dev_base = np.array([
-        pair_stats.get((int(r.pickup_zone), int(r.dropoff_zone)), {"mean": global_mean})["mean"]
-        for r in dev[["pickup_zone", "dropoff_zone"]].itertuples(index=False)
-    ], dtype=np.float64)
-    residual_preds = model_lgb.predict(X_dev)
-    preds = y_dev_base + residual_preds
+    print("\nTraining EtaNet...")
+    model = EtaNet(MAX_ZONES, EMB_DIM, X_tr.shape[1], HIDDEN).to(device)
+    total_params = sum(p.numel() for p in model.parameters())
+    print(f"  Parameters: {total_params:,}")
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=2, factor=0.5, verbose=True)
+    criterion = nn.HuberLoss(delta=1.0)  # delta in normalized units (~y_std seconds)
+
+    t0 = time.time()
+    for epoch in range(1, EPOCHS + 1):
+        model.train()
+        total_loss = 0.0
+        for pu_b, do_b, x_b, y_b in loader:
+            pu_b, do_b, x_b, y_b = pu_b.to(device), do_b.to(device), x_b.to(device), y_b.to(device)
+            optimizer.zero_grad()
+            pred = model(pu_b, do_b, x_b)
+            loss = criterion(pred, y_b)
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item()
+        avg_loss = total_loss / len(loader)
+        scheduler.step(avg_loss)
+        print(f"  Epoch {epoch:2d}/{EPOCHS}  loss={avg_loss:.4f}  lr={optimizer.param_groups[0]['lr']:.2e}")
+
+    print(f"  Training time: {time.time() - t0:.0f}s")
+
+    # Evaluate on dev
+    model.eval()
+    with torch.no_grad():
+        pu_t = torch.from_numpy(pu_dv).to(device)
+        do_t = torch.from_numpy(do_dv).to(device)
+        x_t  = torch.from_numpy(X_dv_n).to(device)
+        pred_n = model(pu_t, do_t, x_t).cpu().numpy()
+    preds = pred_n * y_std + y_mean
     mae = float(np.mean(np.abs(preds - y_dev)))
     print(f"\nDev MAE: {mae:.1f} seconds")
 
-    # Bundle everything needed at inference into model.pkl
+    # Extract weights for numpy inference
+    nn_weights = extract_weights(model)
+    nn_weights["feat_mean"] = feat_mean
+    nn_weights["feat_std"]  = feat_std
+    nn_weights["y_mean"]    = y_mean
+    nn_weights["y_std"]     = y_std
+
     bundle = {
-        "model": model_lgb,
+        "type": "neural_net",
+        "nn_weights": nn_weights,
         "pair_stats": pair_stats,
         "global_mean": global_mean,
         "pickup_avg": pickup_avg,
@@ -260,7 +339,7 @@ def main() -> None:
         "haversine_lookup": haversine_lookup,
         "default_haversine": default_haversine,
         "centroids": centroids,
-        "features": FEATURES,
+        "dense_features": DENSE_FEATURES,
     }
     with open(MODEL_PATH, "wb") as f:
         pickle.dump(bundle, f)
